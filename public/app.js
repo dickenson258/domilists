@@ -1660,7 +1660,12 @@ function showCreator(out, url, data) {
   const keyOf = (v) => v.vid + (v.page ? '#' + v.page : '');
   const col = data.collection;
   if (col || data.selectAll) items.forEach((v) => !exists(v) && chosen.add(keyOf(v))); // 合集、片单默认全选
-  let next = data.next, loading = false;
+  const target = 500;
+  const isYouTubeList = col?.id.startsWith('yt-');
+  const seen = new Set(items.map(keyOf));
+  const consumedCursors = new Set();
+  let next = data.next, queuedVideos = [], loading = false;
+  const hasMore = () => Boolean(next || queuedVideos.length);
   out.innerHTML = `<h3>${col ? ICON.folder(18) + ' ' + esc(t('collectionTitle', col.title)) : esc(data.heading || t('creatorVideos', data.author))} <span class="badge" id="cnt"></span></h3>
     ${col ? `<div class="row series-opts" style="margin-bottom:10px"><label class="inline"><input type="checkbox" id="as-series" checked> ${t('asSeries')}</label>
       <label class="grow series-name">${t('seriesName')}<input class="field" id="series-name" value="${esc(db.videos.find((x) => x.series?.id === col.id)?.series.title || col.title)}" style="padding:8px 12px"></label></div>` : ''}
@@ -1669,7 +1674,8 @@ function showCreator(out, url, data) {
     ${data.partial ? `<div class="warn row" style="margin-bottom:12px"><span class="grow">${t('biliPartial')}</span><button class="btn small" id="refetch">${t('refetchFull')}</button></div>` : ''}
     <div class="row"><button class="btn small" id="all">${t('selectAll')}</button><button class="btn small" id="none">${t('selectNone')}</button>
       <input class="field grow" id="filter" placeholder="${t('filter')}" style="padding:8px 12px">
-      <button class="btn small" id="more">${t('loadMore')}</button><button class="btn small" id="loadall">${t('loadAll')}</button></div>
+      <button class="btn small" id="more">${t('loadMore')}</button><button class="btn small" id="load500" hidden>${t('loadTo500')}</button><button class="btn small" id="loadall">${t('loadAll')}</button></div>
+    <p class="hint" id="load-status" role="status" hidden></p>
     <div class="pick-grid" id="picks"></div>
     <div class="sticky-actions row"><span class="hint" style="margin:0" id="sel"></span><div class="spacer"></div><button class="btn primary" id="addsel">${t('addSelected')}</button></div>`;
   const ft = () => $('#filter').value.trim().toLowerCase();
@@ -1683,26 +1689,51 @@ function showCreator(out, url, data) {
     }).join('');
     $('#cnt').textContent = t('loaded', items.length, data.total);
     $('#sel').textContent = t('selected', chosen.size);
-    $('#more').style.display = $('#loadall').style.display = next ? '' : 'none';
+    $('#more').style.display = $('#loadall').style.display = hasMore() ? '' : 'none';
+    $('#load500').hidden = !isYouTubeList || !hasMore() || items.length >= target;
   };
-  const loadMore = async () => {
-    if (!next || loading) return false;
+  const loadPages = async ({ limit = Infinity, single = false } = {}) => {
+    if (!hasMore() || loading) return;
     loading = true;
-    $('#more').textContent = t('loadingMore');
+    const buttons = ['#more', '#load500', '#loadall'].map((id) => $(id, out));
+    const message = $('#load-status', out);
+    buttons.forEach((button) => { button.disabled = true; });
+    message.hidden = false;
+    message.textContent = t('loadingCounts', items.length, limit);
     try {
-      const d = await api({ url, cursor: next });
-      const seen = new Set(items.map(keyOf));
-      d.videos.forEach((v) => !seen.has(keyOf(v)) && items.push(v));
-      if (col) d.videos.forEach((v) => !exists(v) && chosen.add(keyOf(v)));
-      next = d.next;
-    } catch (e) {
-      toast(t('loadFail') + errText(e));
-      next = null;
+      do {
+        if (!queuedVideos.length && next) {
+          const cursor = next;
+          if (consumedCursors.has(cursor)) {
+            next = null;
+            message.textContent = t('loadRepeated', items.length);
+            return;
+          }
+          const page = await api({ url, cursor });
+          if (!out.isConnected) return;
+          consumedCursors.add(cursor);
+          next = page.next;
+          queuedVideos = page.videos.filter((v) => !seen.has(keyOf(v)) && seen.add(keyOf(v)));
+        }
+        for (const video of queuedVideos.splice(0, limit - items.length)) {
+          items.push(video);
+          if (col && !exists(video)) chosen.add(keyOf(video));
+        }
+        draw();
+        message.textContent = t('loadingCounts', items.length, limit);
+        if (single || !hasMore() || items.length >= limit) break;
+        // Keep requests sequential and leave room for the platform's rate limits.
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        if (!out.isConnected) return;
+      } while (hasMore());
+      message.textContent = t('loadCountsDone', items.length, limit);
+    } catch (error) {
+      if (out.isConnected) message.textContent = t('loadCountsFailed', items.length, errText(error));
+    } finally {
+      loading = false;
+      buttons.forEach((button) => { button.disabled = false; });
+      if (out.isConnected) draw();
     }
-    loading = false;
-    $('#more').textContent = t('loadMore');
-    draw();
-    return true;
   };
   if ($('#refetch')) $('#refetch').onclick = () => $('#go').click();
   if ($('#as-series')) $('#as-series').onchange = (e) => ($('#series-name').disabled = !e.target.checked);
@@ -1715,12 +1746,9 @@ function showCreator(out, url, data) {
   $('#all').onclick = () => { visible().forEach((v) => !exists(v) && chosen.add(keyOf(v))); draw(); };
   $('#none').onclick = () => { chosen.clear(); draw(); };
   $('#filter').oninput = draw;
-  $('#more').onclick = loadMore;
-  $('#loadall').onclick = async () => {
-    // 每页间隔 1 秒，避免触发视频网站的频率限制
-    while (next && (await loadMore())) await new Promise((r) => setTimeout(r, 1000));
-    toast(t('allLoaded'));
-  };
+  $('#more').onclick = () => loadPages({ single: true });
+  $('#load500').onclick = () => loadPages({ limit: target });
+  $('#loadall').onclick = () => loadPages();
   $('#addsel').onclick = () => {
     if (!chosen.size) return toast(t('pickFirst'));
     lastGroup = $('#grp').value;

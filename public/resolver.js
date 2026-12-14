@@ -303,7 +303,7 @@ async function ytApi(url) {
 async function ytCreator(u, opts) {
   const c = decCursor(opts.cursor);
   // 有 API Key：先用 Data API；失败时如果装了助手，第一页改用网页内部接口
-  if (opts.ytKey && !c?.token) {
+  if (opts.ytKey && !c?.token && !c?.embed) {
     try { return await ytCreatorApi(u, c, opts.ytKey); }
     catch (e) { if (!transport || c?.pageToken) throw e; }
   }
@@ -412,7 +412,9 @@ async function ytCreatorEmbed(u, c) {
     listId = u.searchParams.get('list') || (channelId && 'UU' + channelId.slice(2));
     if (!listId) throw fail('NEED_HELPER_OR_KEY');
   }
-  const ids = await ytEmbedPlaylist(listId);
+  const available = await ytEmbedPlaylist(listId);
+  const skip = new Set(c?.skip);
+  const ids = available.filter((id) => !skip.has(id));
   let cover;
   if (!author) {
     try {
@@ -431,8 +433,8 @@ async function ytCreatorEmbed(u, c) {
   const nextOffset = from + PAGE;
   return {
     author: author || 'YouTube', cover, total: ids.length, videos,
-    next: nextOffset < ids.length ? encCursor({ embed: listId, author, offset: nextOffset }) : null,
-    ...(ids.length >= 200 ? { noteCode: 'YT_EMBED_CAP' } : {}),
+    next: nextOffset < ids.length ? encCursor({ embed: listId, author, offset: nextOffset, skip: c?.skip }) : null,
+    ...(available.length >= 200 ? { noteCode: 'YT_EMBED_CAP' } : {}),
   };
 }
 
@@ -458,6 +460,11 @@ async function ytCreatorWeb(u, c) {
   if (!listId && !author) author = r.owner || r.videos.find((v) => v.author)?.author || decodeURIComponent(u.pathname.split('/')[1] || '');
   if (listId) author = r.title || 'Playlist'; // 播放列表：author 字段放列表名，视频各自保留所属频道
   r.videos.forEach((v) => (v.author = listId ? v.author || '' : author));
+  if (r.blocked && listId) {
+    // The web fallback can read the first page. Further public IDs may be available to the embedded player.
+    return { author, cover: r.cover, videos: r.videos,
+      next: encCursor({ embed: listId, author, skip: r.videos.map((v) => v.vid) }), noteCode: 'YT_TRY_EMBED' };
+  }
   return { author, cover: r.cover, videos: r.videos, next: r.next ? encCursor({ token: r.next, author, list: !!listId }) : null, ...(r.blocked ? { noteCode: 'YT_FIRST_PAGE' } : {}) };
 }
 
